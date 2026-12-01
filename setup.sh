@@ -10,6 +10,8 @@
 #   * read-only SD card, with a callback that flips it to read-write only while
 #     the access point is up (so the new Wi-Fi credentials can be saved), then
 #     back to read-only once the Pi is connected again
+#   * Ethernet: DHCP, plus a fixed link-local address 169.254.246.100 so a
+#     direct cable to a laptop works with no DHCP server
 #
 # Run on the Pi, from a checkout of this repo, as root:
 #     sudo ./setup.sh [--no-readonly]
@@ -23,6 +25,7 @@
 #     AP_NAME=...       AP/mDNS name (default: rpiclock-<nnn>)
 #     COUNTRY=US        Wi-Fi regulatory country (required before Wi-Fi works
 #                       on current Pi OS; skip if the Imager already set it)
+#     ETH_LL=...        fixed Ethernet address (default: 169.254.246.100/16)
 #
 # NOTE: written for a Pi 3 B (on-board 2.4 GHz Wi-Fi, which supports AP mode).
 # Boards without on-board Wi-Fi need a USB dongle that supports AP mode
@@ -221,7 +224,42 @@ exit 0
 EOF
 chmod 755 /usr/local/bin/comitup-callback
 
+# Comitup deletes and re-creates its hotspot profile in
+# /etc/NetworkManager/system-connections on EVERY start (assure_hotspot() in
+# comitup/states.py). On a read-only card that fails and comitup crash-loops
+# before it ever reaches HOTSPOT, so the callback above never gets a chance
+# to open the card. Open it before comitup starts instead; comitup always
+# begins in HOTSPOT, and the CONNECTED callback closes the card again.
+# ('-' = start comitup even if the remount fails.)
+mkdir -p /etc/systemd/system/comitup.service.d
+cat > /etc/systemd/system/comitup.service.d/rpi60-dc-clock-rw.conf <<'EOF'
+# installed by RPI60-DC-CLOCK setup.sh
+[Service]
+ExecStartPre=-/usr/local/sbin/rw
+EOF
+
 systemctl enable comitup.service avahi-daemon.service
+
+# --------------------------------------------------------------- Ethernet ---
+# DHCP as usual, plus a FIXED link-local address (ETH_LL, default
+# 169.254.246.100/16) so a laptop on a direct cable can always find the Pi
+# with no DHCP server. NetworkManager can't add a static address only when
+# DHCP fails, so it is always present alongside any DHCP address. (Two clocks
+# on the same LAN would clash - give each its own ETH_LL.)
+# dhcp-timeout=infinity keeps the profile up while no DHCP server answers.
+ETH_LL="${ETH_LL:-169.254.246.100/16}"
+say "Configuring Ethernet: DHCP + fixed ${ETH_LL}"
+ETH_CON="rpi60-ethernet"
+nmcli -t -f NAME connection show | grep -qx "$ETH_CON" &&
+    nmcli connection delete "$ETH_CON" >/dev/null
+# no ifname: applies to whichever wired port the board has
+nmcli connection add type ethernet con-name "$ETH_CON" \
+    connection.autoconnect yes connection.autoconnect-priority 10 \
+    ipv4.method auto ipv4.addresses "$ETH_LL" ipv4.link-local disabled \
+    ipv4.dhcp-timeout infinity ipv4.may-fail yes \
+    ipv6.method auto ipv6.may-fail yes >/dev/null
+# Don't bring it up here - that could drop an Ethernet SSH session.
+# It takes over from the default 'Wired connection 1' on the next boot.
 
 # ------------------------------------------------------------------ clock ----
 say "Building and installing the clock"
@@ -304,5 +342,8 @@ Afterwards:
     the password.  The card is read-write only while the AP is up and goes
     back to read-only when the Pi connects.
   * To change anything on the card by hand:  sudo rw  ...  sudo ro
+  * Ethernet: DHCP address from your router, plus always ${ETH_LL%/*}
+    (direct cable: give the laptop e.g. 169.254.246.1/16, or let it
+    self-assign a 169.254.x.y address)
   * Logs: journalctl -t comitup-callback ; /var/log/comitup.log
 EOF
