@@ -238,6 +238,51 @@ cat > /etc/systemd/system/comitup.service.d/rpi60-dc-clock-rw.conf <<'EOF'
 ExecStartPre=-/usr/local/sbin/rw
 EOF
 
+# NetworkManager.service runs with ProtectSystem=true, so it has a private
+# mount namespace snapshotted at boot - while / was read-only. Remounting /
+# rw later does NOT reach that snapshot, so NM can never save a profile
+# (keyfile: "Read-only file system", reported as "settings plugin does not
+# support adding connections"). Give it its own bind mounts of the dirs it
+# writes; they follow the card's real rw/ro state.
+mkdir -p /etc/systemd/system/NetworkManager.service.d
+cat > /etc/systemd/system/NetworkManager.service.d/rpi60-dc-clock-rw.conf <<'EOF'
+# installed by RPI60-DC-CLOCK setup.sh
+[Service]
+ReadWritePaths=-/etc/NetworkManager -/etc/netplan
+EOF
+
+# Comitup builds its WPA hotspot with only key-mgmt=wpa-psk, so NM offers
+# WPA1/TKIP too, and the Pi's brcmfmac driver refuses to start the AP
+# ("nl80211: kernel reports: key setting validation failed"). Pin it to
+# WPA2/CCMP, no PMF. Comitup has no option for this, so patch its nm.py
+# (idempotent; a comitup package upgrade undoes it - re-run setup.sh).
+COMITUP_NM=/usr/share/comitup/comitup/nm.py
+if [ -n "$AP_PASSWORD" ] || grep -q '^ap_password:' /etc/comitup.conf; then
+    if grep -q 'rpi60-dc-clock' "$COMITUP_NM"; then
+        echo "comitup hotspot already pinned to WPA2/CCMP"
+    elif python3 - "$COMITUP_NM" <<'PY'
+import sys
+path = sys.argv[1]
+src = open(path).read()
+anchor = '        settings["802-11-wireless-security"]["psk"] = password\n'
+if src.count(anchor) != 1:
+    sys.exit("anchor line not found exactly once")
+add = (
+    '        # rpi60-dc-clock: brcmfmac AP rejects WPA1/TKIP\n'
+    '        settings["802-11-wireless-security"]["proto"] = dbus.Array(["rsn"], signature="s")\n'
+    '        settings["802-11-wireless-security"]["pairwise"] = dbus.Array(["ccmp"], signature="s")\n'
+    '        settings["802-11-wireless-security"]["group"] = dbus.Array(["ccmp"], signature="s")\n'
+    '        settings["802-11-wireless-security"]["pmf"] = dbus.Int32(1)  # disable\n'
+)
+open(path, "w").write(src.replace(anchor, anchor + add))
+PY
+    then
+        echo "comitup hotspot pinned to WPA2/CCMP"
+    else
+        warn "could not patch $COMITUP_NM - a WPA hotspot may fail to start on brcmfmac"
+    fi
+fi
+
 systemctl enable comitup.service avahi-daemon.service
 
 # --------------------------------------------------------------- Ethernet ---
