@@ -4,7 +4,8 @@
 # image into the RPI60-DC-CLOCK appliance:
 #
 #   * chrony for time sync
-#   * lgpio + the clock program, run by clock.service
+#   * lgpio + the clock program, run by clock.service; SPI enabled to drive
+#     the display's shift registers
 #   * Comitup: joins known Wi-Fi networks, otherwise runs an access point with
 #     a web page for choosing a new network/password
 #   * read-only SD card, with a callback that flips it to read-write only while
@@ -39,7 +40,7 @@ READONLY=1
 for a in "$@"; do
     case "$a" in
         --no-readonly) READONLY=0 ;;
-        -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,35p' "$0"; exit 0 ;;
         *) echo "unknown option: $a" >&2; exit 2 ;;
     esac
 done
@@ -307,6 +308,16 @@ nmcli connection add type ethernet con-name "$ETH_CON" \
 # It takes over from the default 'Wired connection 1' on the next boot.
 
 # ------------------------------------------------------------------ clock ----
+# The display's 74HC595 chain is wired to the SPI0 pins (GPIO 10/11/8 =
+# MOSI/SCLK/CE0); the clock drives it with the SPI hardware via
+# /dev/spidev0.0 (it falls back to slow bit-banging if SPI is off).
+# Takes effect on the next boot.
+say "Enabling SPI"
+put_block "$BOOTFS/config.txt" "rpi60-dc-clock-spi" <<'EOF'
+[all]
+dtparam=spi=on
+EOF
+
 say "Building and installing the clock"
 gcc -Wall -O2 "$REPO/code/clock.c" -o /usr/local/bin/clock -llgpio
 chmod 755 /usr/local/bin/clock

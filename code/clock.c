@@ -1,46 +1,79 @@
+#include <errno.h>
+#include <fcntl.h>
 #include <lgpio.h>
+#include <linux/spi/spidev.h>
+#include <sched.h>
 #include <signal.h>
-#include <stdio.h>
-
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/timex.h>
 #include <time.h>
 #include <unistd.h>
 
+// The display is a Sperry SP-35x Panaplex (neon gas discharge) multiplexed
+// display, not LEDs.  Each digit pair's anode is switched on in turn; between
+// strobes its gas de-ionises, and if a pair stays dark too long some segments
+// fail to re-strike ("dropped segments").  Sperry's multiplex spec:
+//   refresh period   <= 10 ms typical with keep-alive (3 ms without)
+//   anode on time    >= 80 us
+//   inter-digit blank >= 40 us (55 us typical)
+// With 3 pairs: 3 * (DWELL + GAP) ~= 5 ms refresh, ~200 Hz.
+#define DWELL_US 1500 // how long each digit pair is lit
+#define GAP_US 100    // everything off between pairs (de-ionisation time)
+
+// aux latch (U3) bits, loaded once a second
 #define BLANKING 4
 #define DOTS 8
 #define LOCK 1
 
-// how long each digit pair stays strobed (microseconds)
-#define DWELL 5000
-
 #define GPIOCHIP 0 // /dev/gpiochip0 (the 40-pin header on all Pi models)
 
-// 74HC595 chain: Broadcom GPIO pins 10, 11 & 8 for data, clock and latch
+// 74HC595 chain on SPI0: GPIO 10 (MOSI) = data, 11 (SCLK) = clock,
+// 8 (CE0) = latch.  CE0 goes high at the end of each transfer, which is the
+// rising edge that latches the 595 outputs.
+#define SPI_DEV "/dev/spidev0.0"
+#define SPI_HZ 2000000
 #define SR_DATA 10
 #define SR_CLOCK 11
 #define SR_LATCH 8
 #define SR_BITS 32
 
-// Bit positions in the 32-bit shift register image that are toggled directly.
-// They must match the bitfield layout of interfaceUnion in main(); main()
-// verifies that at startup.
-#define SR_BIT_BLANKING 8  // == interface.blanking
-#define SR_BIT_SECONDS 9   // == interface.seconds
-#define SR_BIT_MINUTES 10  // == interface.minutes
-#define SR_BIT_HOURS 11    // == interface.hours
-#define SR_BIT_LATCH_U3 12 // == interface.latchU3
+// Bit positions in the 32-bit shift register image.
+#define SR_SHIFT_LOWER 0   // bits 0-3: BCD of the right digit
+#define SR_SHIFT_UPPER 4   // bits 4-7: BCD of the left digit
+#define SR_BIT_BLANKING 8  // segment current on (drives the DM8880 program pin)
+#define SR_BIT_SECONDS 9   // seconds anode
+#define SR_BIT_MINUTES 10  // minutes anode
+#define SR_BIT_HOURS 11    // hours anode
+#define SR_BIT_LATCH_U3 12 // aux latch enable
 
 // back-panel offset encoder: pin 1 = gnd, pins 2-5 = gpio 21,20,16,12
 static const int ENC_PINS[4] = {21, 20, 16, 12};
 
 static int chip = -1;          // lgpio gpiochip handle
+static int spiFd = -1;         // spidev handle; -1 = bit-bang fallback
 static uint32_t srOutput = 0;  // shadow of the shift register contents
 
-// Shift all SR_BITS out MSB first, then rising edge on latch.
-// (same behaviour as wiringPi's sr595 driver this replaces)
+// Push srOutput to the 595s, MSB first, latched at the end.
 static void srShift(void) {
+  if (spiFd >= 0) {
+    uint8_t tx[4] = {srOutput >> 24, srOutput >> 16, srOutput >> 8, srOutput};
+    struct spi_ioc_transfer xfer = {
+        .tx_buf = (unsigned long)tx,
+        .len = sizeof tx,
+        .speed_hz = SPI_HZ,
+        .bits_per_word = 8,
+    };
+    if (ioctl(spiFd, SPI_IOC_MESSAGE(1), &xfer) < 0)
+      perror("spi transfer");
+    return;
+  }
+  // fallback: bit-bang on the same pins (much slower: ~0.3 ms per shift)
   lgGpioWrite(chip, SR_LATCH, 0);
   for (int bit = SR_BITS - 1; bit >= 0; --bit) {
     lgGpioWrite(chip, SR_DATA, (srOutput >> bit) & 1);
@@ -50,13 +83,24 @@ static void srShift(void) {
   lgGpioWrite(chip, SR_LATCH, 1);
 }
 
-// set/clear one bit of the shift register image and push it out
-static void srWriteBit(int bit, int value) {
-  if (value)
-    srOutput |= (1u << bit);
-  else
-    srOutput &= ~(1u << bit);
+static void srWrite(uint32_t image) {
+  srOutput = image;
   srShift();
+}
+
+static int openSpi(void) {
+  int fd = open(SPI_DEV, O_RDWR);
+  if (fd < 0)
+    return -1;
+  uint8_t mode = SPI_MODE_0, bits = 8;
+  uint32_t hz = SPI_HZ;
+  if (ioctl(fd, SPI_IOC_WR_MODE, &mode) < 0 ||
+      ioctl(fd, SPI_IOC_WR_BITS_PER_WORD, &bits) < 0 ||
+      ioctl(fd, SPI_IOC_WR_MAX_SPEED_HZ, &hz) < 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
 }
 
 // Is the system clock synchronised?  Returns 0 when locked, non-zero otherwise
@@ -64,8 +108,7 @@ static void srWriteBit(int bit, int value) {
 //
 // chronyd publishes its state to the kernel (it clears STA_UNSYNC once it is
 // synchronised; this needs "rtcsync" in chrony.conf, which setup.sh enforces).
-// Reading it with ntp_adjtime(modes=0) is a cheap, read-only syscall, so we
-// don't have to fork a process and stall the display refresh.
+// Reading it with ntp_adjtime(modes=0) is a cheap, read-only syscall.
 static int clockUnlocked(void) {
   struct timex tx = {0}; // modes == 0: query only, changes nothing
   int state = ntp_adjtime(&tx);
@@ -91,70 +134,76 @@ static void onSignal(int sig) {
   stopRequested = 1;
 }
 
-// Strobe all-zero data into one digit-pair latch, using the same
-// blanking-bit sequence as the normal refresh.
-static void loadZeros(int strobeBit) {
-  srOutput = 1u << strobeBit;
-  srWriteBit(SR_BIT_BLANKING, 1);
-  lguSleep(DWELL / 1e6);
-  srWriteBit(SR_BIT_BLANKING, 0);
+// ---- timing: absolute deadlines on CLOCK_MONOTONIC so jitter doesn't add up
+static struct timespec deadline;
+
+static void tsAddUs(struct timespec *t, long us) {
+  t->tv_nsec += us * 1000L;
+  while (t->tv_nsec >= 1000000000L) {
+    t->tv_nsec -= 1000000000L;
+    t->tv_sec++;
+  }
 }
 
-// Called when we are asked to stop: put zeros in every latch (seconds,
-// minutes, hours, then the aux latch holding BLANKING/LOCK/DOTS) and leave the
-// pins at their idle levels (data/clock low, latch high).
+// Sleep until `us` after the previous deadline.  If we have fallen more than
+// a refresh period behind (e.g. a long stall), resynchronise instead of
+// rushing through the backlog.
+static void waitUs(long us) {
+  struct timespec now;
+  tsAddUs(&deadline, us);
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  long behindUs = (now.tv_sec - deadline.tv_sec) * 1000000L +
+                  (now.tv_nsec - deadline.tv_nsec) / 1000L;
+  if (behindUs > 3 * (DWELL_US + GAP_US)) {
+    deadline = now;
+    return;
+  }
+  while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &deadline, NULL) ==
+             EINTR &&
+         !stopRequested)
+    ;
+}
+
+static uint32_t digits(int upper, int lower) {
+  return (uint32_t)(lower & 0xf) << SR_SHIFT_LOWER |
+         (uint32_t)(upper & 0xf) << SR_SHIFT_UPPER;
+}
+
+// Light one digit pair for DWELL_US, then blank everything for GAP_US.
+static void showPair(int anodeBit, int upper, int lower) {
+  srWrite(digits(upper, lower) | 1u << anodeBit | 1u << SR_BIT_BLANKING);
+  waitUs(DWELL_US);
+  srWrite(0); // anode and segment current off
+  waitUs(GAP_US);
+}
+
+// Load the aux latch U3 (blanking / lock LED / colon), with the display dark.
+static void loadAux(int flags) {
+  uint32_t image = digits(flags, 0);
+  srWrite(image | 1u << SR_BIT_LATCH_U3);
+  srWrite(image); // latch holds on the falling edge of the enable
+}
+
+// Called when we are asked to stop: zero the aux latch and leave every
+// shift register output low (CE0/latch idles high).
 static void shutdownDisplay(void) {
-  loadZeros(SR_BIT_SECONDS);
-  loadZeros(SR_BIT_MINUTES);
-  loadZeros(SR_BIT_HOURS);
-  srOutput = 0;
-  srWriteBit(SR_BIT_LATCH_U3, 1); // aux latch loads on this bit's rising edge
-  srWriteBit(SR_BIT_LATCH_U3, 0);
-  srShift(); // all-zero image, latch idles high
+  loadAux(0);
+  srWrite(0);
+}
+
+// Run at real-time priority with memory locked so Linux scheduling and paging
+// don't stretch a pair's dark time.  Not fatal if it fails (e.g. not root).
+static void goRealtime(void) {
+  struct sched_param sp = {.sched_priority = 50};
+  if (sched_setscheduler(0, SCHED_FIFO, &sp) < 0)
+    fprintf(stderr, "warning: SCHED_FIFO failed (%s)\n", strerror(errno));
+  if (mlockall(MCL_CURRENT | MCL_FUTURE) < 0)
+    fprintf(stderr, "warning: mlockall failed (%s)\n", strerror(errno));
+  prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
 }
 
 int main(void) {
-  int i;
-
-  union {
-    struct {
-      uint32_t lower : 4;
-      uint32_t upper : 4;
-      uint32_t blanking : 1;
-      uint32_t seconds : 1;
-      uint32_t minutes : 1;
-      uint32_t hours : 1;
-      uint32_t latchU3 : 1;
-    } interface;
-    uint32_t data;
-  } interfaceUnion = {.data = 0}; // zero all 32 bits, not just the 13 used
-
-  interfaceUnion.interface.lower = 0;
-  interfaceUnion.interface.upper = 0;
-  interfaceUnion.interface.blanking = 0;
-  interfaceUnion.interface.seconds = 0;
-  interfaceUnion.interface.minutes = 0;
-  interfaceUnion.interface.hours = 0;
-  interfaceUnion.interface.latchU3 = 0;
-
-  // make sure the bitfield layout matches the SR_BIT_* positions we rely on
-#define CHECK_BIT(field, pos)                                                  \
-  do {                                                                         \
-    interfaceUnion.data = 0;                                                   \
-    interfaceUnion.interface.field = 1;                                        \
-    if (interfaceUnion.data != (1u << (pos))) {                                \
-      printf("ERROR! bitfield layout mismatch (" #field ") %s %i\n",           \
-             __FILE__, __LINE__);                                              \
-      return -1;                                                               \
-    }                                                                          \
-  } while (0)
-  CHECK_BIT(blanking, SR_BIT_BLANKING);
-  CHECK_BIT(seconds, SR_BIT_SECONDS);
-  CHECK_BIT(minutes, SR_BIT_MINUTES);
-  CHECK_BIT(hours, SR_BIT_HOURS);
-  CHECK_BIT(latchU3, SR_BIT_LATCH_U3);
-#undef CHECK_BIT
-  interfaceUnion.data = 0;
+  setvbuf(stdout, NULL, _IOLBF, 0);
 
   chip = lgGpiochipOpen(GPIOCHIP);
   if (chip < 0) {
@@ -163,17 +212,25 @@ int main(void) {
     return -1;
   }
 
-  // shift register outputs: data/clock low, latch idles high
-  if (lgGpioClaimOutput(chip, 0, SR_DATA, 0) < 0 ||
-      lgGpioClaimOutput(chip, 0, SR_CLOCK, 0) < 0 ||
-      lgGpioClaimOutput(chip, 0, SR_LATCH, 1) < 0) {
-    printf("ERROR! can't claim shift register pins %s %i\n", __FILE__,
-           __LINE__);
-    return -1;
+  spiFd = openSpi();
+  if (spiFd >= 0) {
+    printf("driving the display over %s at %d Hz\n", SPI_DEV, SPI_HZ);
+  } else {
+    printf("WARNING: can't open %s (%s); bit-banging GPIO instead.\n"
+           "Enable SPI (dtparam=spi=on) for a brighter, steadier display.\n",
+           SPI_DEV, strerror(errno));
+    // shift register outputs: data/clock low, latch idles high
+    if (lgGpioClaimOutput(chip, 0, SR_DATA, 0) < 0 ||
+        lgGpioClaimOutput(chip, 0, SR_CLOCK, 0) < 0 ||
+        lgGpioClaimOutput(chip, 0, SR_LATCH, 1) < 0) {
+      printf("ERROR! can't claim shift register pins %s %i\n", __FILE__,
+             __LINE__);
+      return -1;
+    }
   }
 
   // setup the encoder on the back (inputs with pull-ups)
-  for (i = 0; i < 4; i++) {
+  for (int i = 0; i < 4; i++) {
     if (lgGpioClaimInput(chip, LG_SET_PULL_UP, ENC_PINS[i]) < 0) {
       printf("ERROR! can't claim encoder gpio %d %s %i\n", ENC_PINS[i],
              __FILE__, __LINE__);
@@ -183,11 +240,6 @@ int main(void) {
 
   printf("RTC to derive True Time 60-DC display\n");
 
-
-  int oldSl = -1; // used to detect a new led update period...
-  int locked = 1; // set to zero when the clock is synchronised
-  int offset = 0; // hours offset from the back-panel encoder
-
   // exit cleanly on systemctl stop/restart, reboot or ctrl-c
   struct sigaction sa = {0};
   sa.sa_handler = onSignal; // no SA_RESTART: interrupt sleeps promptly
@@ -195,99 +247,39 @@ int main(void) {
   sigaction(SIGTERM, &sa, NULL);
   sigaction(SIGINT, &sa, NULL);
 
+  goRealtime();
+
+  time_t lastSecond = (time_t)-1;
+  int offset = 0; // hours offset from the back-panel encoder
+  clock_gettime(CLOCK_MONOTONIC, &deadline);
+
   while (!stopRequested) {
     time_t now = time(NULL);
-
     struct tm utc;
     gmtime_r(&now, &utc);
 
-    int hh = utc.tm_hour / 10, hl = utc.tm_hour % 10, mh = utc.tm_min / 10,
-        ml = utc.tm_min % 10, sh = utc.tm_sec / 10, sl = utc.tm_sec % 10;
-
-    //    printf ("%s h=%i%i m=%i%i s=%i%i\n",t,hh,hl,mh,ml,sh,sl);
-
-    // get the offset
-    offset = readOffset(offset);
-    //    printf ("12=%i 16=%i 20=%i 21=%i
-    //    ",digitalRead(12),digitalRead(16),digitalRead(20),digitalRead(21));
-    //    printf ("offset=%i\n",offset);
-    int hours = hh * 10 + hl - offset;
-    //    printf ("hours1=%i\n",hours);
-    if (hours >= 24) {
-      hours -= 24;
-    } else if (hours < 0) {
-      hours += 24;
+    // once a second: offset switches, lock LED, blinking colon
+    if (now != lastSecond) {
+      lastSecond = now;
+      offset = readOffset(offset);
+      int flags = BLANKING;
+      if (clockUnlocked() == 0)
+        flags |= LOCK;
+      if (utc.tm_sec & 1)
+        flags |= DOTS;
+      loadAux(flags);
     }
-    hours %= 24;
-    //    printf ("hours2=%i\n",hours);
-    hl = hours % 10;
-    hh = hours / 10;
 
-    //    printf ("%s h=%i%i m=%i%i s=%i%i\n",t,hh,hl,mh,ml,sh,sl);
-    // Each field is sent as: load the shift register image with this field's
-    // strobe bit set, push it with the blanking bit up for DWELL, then push it
-    // again with blanking down.  The "interface.<field> = 0" after each push
-    // clears OUR copy so the next field's image doesn't carry this strobe
-    // (the image already pushed keeps its strobe until the next field loads).
-    // Don't remove them: all three strobes would then pile up.
+    int hours = ((utc.tm_hour - offset) % 24 + 24) % 24;
 
-    // send seconds
-    interfaceUnion.interface.lower = sl;
-    interfaceUnion.interface.upper = sh;
-    interfaceUnion.interface.seconds = 1;
-    srOutput = interfaceUnion.data;
-    srWriteBit(SR_BIT_BLANKING, 1);
-    interfaceUnion.interface.seconds = 0;
-    lguSleep(DWELL / 1e6);
-    srWriteBit(SR_BIT_BLANKING, 0);
-
-    // send minutes
-    interfaceUnion.interface.lower = ml;
-    interfaceUnion.interface.upper = mh;
-    interfaceUnion.interface.minutes = 1;
-    srOutput = interfaceUnion.data;
-    srWriteBit(SR_BIT_BLANKING, 1);
-    interfaceUnion.interface.minutes = 0;
-    lguSleep(DWELL / 1e6);
-    srWriteBit(SR_BIT_BLANKING, 0);
-
-    // send hours
-    interfaceUnion.interface.lower = hl;
-    interfaceUnion.interface.upper = hh;
-    interfaceUnion.interface.hours = 1;
-    srOutput = interfaceUnion.data;
-    srWriteBit(SR_BIT_BLANKING, 1);
-    interfaceUnion.interface.hours = 0;
-    lguSleep(DWELL / 1e6);
-    srWriteBit(SR_BIT_BLANKING, 0);
-
-
-    // only do this once a second....
-    if (oldSl!=sl) {
-      oldSl=sl;
-
-      // cheap syscall, so it is fine to check every second
-      locked = clockUnlocked();
-
-      interfaceUnion.interface.upper = BLANKING;
-
-      if (locked==0) { // anything but zero is unlocked....
-        interfaceUnion.interface.upper |= LOCK;
-      }
-
-      // set the : to toggle every second
-      if (sl & 1) {
-        interfaceUnion.interface.upper |= DOTS;
-      }
-
-      interfaceUnion.interface.lower = 0;
-      srOutput = interfaceUnion.data;
-      srWriteBit(SR_BIT_LATCH_U3, 1);
-      srWriteBit(SR_BIT_LATCH_U3, 0); // toggle the e bit to load the latch
-      }
-    }
+    showPair(SR_BIT_SECONDS, utc.tm_sec / 10, utc.tm_sec % 10);
+    showPair(SR_BIT_MINUTES, utc.tm_min / 10, utc.tm_min % 10);
+    showPair(SR_BIT_HOURS, hours / 10, hours % 10);
+  }
 
   shutdownDisplay();
+  if (spiFd >= 0)
+    close(spiFd);
   lgGpiochipClose(chip);
   return 0;
 }
