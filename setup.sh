@@ -19,9 +19,9 @@
 # interrupt a Wi-Fi SSH session.
 #
 # Optional environment:
-#     AP_PASSWORD=...   WPA password (8-63 chars) for the setup access point.
-#                       Without it the AP is OPEN - anyone nearby can change the
-#                       clock's Wi-Fi.  Strongly recommended.
+#     AP_PASSWORD=...   WPA2 password (8-63 chars) for the setup access point.
+#                       Default: none - the AP is OPEN, so anyone nearby can
+#                       join it and change the clock's Wi-Fi.
 #     AP_NAME=...       AP/mDNS name (default: rpiclock-<nnn>)
 #     COUNTRY=US        Wi-Fi regulatory country (required before Wi-Fi works
 #                       on current Pi OS; skip if the Imager already set it)
