@@ -25,6 +25,7 @@
 // With 3 pairs: 3 * (DWELL + GAP) ~= 5 ms refresh, ~200 Hz.
 #define DWELL_US 1500 // how long each digit pair is lit
 #define GAP_US 100    // everything off between pairs (de-ionisation time)
+#define AUX_SETTLE_US 300 // U3 data-input RC settle time, see loadAux()
 
 // aux latch (U3) bits, loaded once a second
 #define BLANKING 4
@@ -178,10 +179,18 @@ static void showPair(int anodeBit, int upper, int lower) {
 }
 
 // Load the aux latch U3 (blanking / lock LED / colon), with the display dark.
+// U3 is a 4042: transparent while E is high, holds on E's falling edge.  Its
+// data inputs sit behind 33k/1nF filters (R28-R31, C1-C4; tau ~33 us), so give
+// them time to settle before the enable drops.  Without this, fast SPI writes
+// latch stale flags and the display shows " .0 .0 .0".
 static void loadAux(int flags) {
   uint32_t image = digits(flags, 0);
-  srWrite(image | 1u << SR_BIT_LATCH_U3);
-  srWrite(image); // latch holds on the falling edge of the enable
+  srWrite(image); // present data, enable low
+  waitUs(AUX_SETTLE_US);
+  srWrite(image | 1u << SR_BIT_LATCH_U3); // enable high: transparent
+  waitUs(AUX_SETTLE_US);
+  srWrite(image); // enable falls: latch holds
+  waitUs(AUX_SETTLE_US);
 }
 
 // Called when we are asked to stop: zero the aux latch and leave every

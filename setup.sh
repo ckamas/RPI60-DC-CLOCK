@@ -239,18 +239,26 @@ cat > /etc/systemd/system/comitup.service.d/rpi60-dc-clock-rw.conf <<'EOF'
 ExecStartPre=-/usr/local/sbin/rw
 EOF
 
-# NetworkManager.service runs with ProtectSystem=true, so it has a private
-# mount namespace snapshotted at boot - while / was read-only. Remounting /
-# rw later does NOT reach that snapshot, so NM can never save a profile
-# (keyfile: "Read-only file system", reported as "settings plugin does not
-# support adding connections"). Give it its own bind mounts of the dirs it
-# writes; they follow the card's real rw/ro state.
+# NetworkManager.service runs with ProtectSystem=true/ProtectHome=read-only,
+# so it gets a private mount namespace cloned at boot - while / was
+# read-only. Remounting / rw later does NOT reach that clone (ReadWritePaths=
+# doesn't help: its bind mounts inherit the boot-time ro flag), so NM can
+# never save a profile (keyfile: "Read-only file system", reported as
+# "settings plugin does not support adding connections") and Comitup
+# crash-loops. Turn the sandbox off so NM sees the card's real rw/ro state.
 mkdir -p /etc/systemd/system/NetworkManager.service.d
 cat > /etc/systemd/system/NetworkManager.service.d/rpi60-dc-clock-rw.conf <<'EOF'
 # installed by RPI60-DC-CLOCK setup.sh
 [Service]
-ReadWritePaths=-/etc/NetworkManager -/etc/netplan
+ProtectSystem=no
+ProtectHome=no
+ReadWritePaths=
 EOF
+
+# NM rewrites /etc/resolv.conf on every connect, which fails while the card
+# is read-only (leaving it with no nameservers, so DNS/NTP break). Point it
+# at NM's copy in /run, which NM keeps up to date.
+ln -sfn /run/NetworkManager/resolv.conf /etc/resolv.conf
 
 # Comitup builds its WPA hotspot with only key-mgmt=wpa-psk, so NM offers
 # WPA1/TKIP too, and the Pi's brcmfmac driver refuses to start the AP
