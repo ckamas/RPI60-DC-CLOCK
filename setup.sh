@@ -179,6 +179,19 @@ mount -o remount,ro $BOOTFS && mount -o remount,ro / && echo "SD card is now REA
 EOF
 chmod 755 /usr/local/sbin/rw /usr/local/sbin/ro
 
+# rpi-swap's default ("auto" = zram+file) backs zram with /var/swap through a
+# loop device. The kernel holds that file open for writing, so / can never be
+# remounted read-only ("mount point is busy"), and idle pages get written to
+# the card. Use RAM-only zram swap instead (takes effect at next boot).
+if [ -d /etc/rpi ]; then
+    mkdir -p /etc/rpi/swap.conf.d
+    cat > /etc/rpi/swap.conf.d/rpi60-dc-clock.conf <<'EOF'
+# installed by RPI60-DC-CLOCK setup.sh: no swap file on the read-only card
+[Main]
+Mechanism=zram
+EOF
+fi
+
 # Comitup calls this as root with HOTSPOT | CONNECTING | CONNECTED.
 #   HOTSPOT    -> no usable network; the user is about to pick one in the web
 #                 page and NetworkManager will save it, so open the card.
