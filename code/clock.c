@@ -200,6 +200,79 @@ static void shutdownDisplay(void) {
   srWrite(0);
 }
 
+// ---- test mode: clock --test [digit] [sec|min|hr]
+// Shows the same digit in both places of each selected pair, using the normal
+// multiplex timing so the tubes see their usual duty cycle.  Unselected pairs
+// still get their time slot, but with the anode off.
+//   clock --test            cycle 0-9 on every pair, 2 s per digit
+//   clock --test 8          hold 8 on every pair
+//   clock --test 1 sec      hold 1 on the seconds pair only
+// Stop the service first: sudo systemctl stop clock
+#define TEST_STEP_S 2
+
+static const struct {
+  const char *name;
+  int bit;
+} PAIRS[3] = {
+    {"sec", SR_BIT_SECONDS}, {"min", SR_BIT_MINUTES}, {"hr", SR_BIT_HOURS}};
+
+static void showDark(void) {
+  srWrite(0);
+  waitUs(DWELL_US + GAP_US);
+}
+
+static int runTest(int holdDigit, int pairMask) {
+  loadAux(BLANKING); // segment current enabled, lock LED and colon off
+  int digit = holdDigit >= 0 ? holdDigit : 0;
+  int lastDigit = -1;
+  time_t stepStart = time(NULL);
+
+  while (!stopRequested) {
+    if (holdDigit < 0 && time(NULL) - stepStart >= TEST_STEP_S) {
+      stepStart = time(NULL);
+      digit = (digit + 1) % 10;
+    }
+    if (digit != lastDigit) {
+      lastDigit = digit;
+      printf("test: showing %d%d on", digit, digit);
+      for (int i = 0; i < 3; i++)
+        if (pairMask & 1 << i)
+          printf(" %s", PAIRS[i].name);
+      printf("\n");
+    }
+    for (int i = 0; i < 3; i++) {
+      if (pairMask & 1 << i)
+        showPair(PAIRS[i].bit, digit, digit);
+      else
+        showDark();
+    }
+  }
+  return 0;
+}
+
+// Parse "--test [digit] [sec|min|hr]".  Returns 0 on success.
+static int parseTestArgs(int argc, char **argv, int *holdDigit,
+                         int *pairMask) {
+  *holdDigit = -1;
+  *pairMask = 7;
+  for (int a = 2; a < argc; a++) {
+    const char *s = argv[a];
+    if (s[0] >= '0' && s[0] <= '9' && s[1] == '\0') {
+      *holdDigit = s[0] - '0';
+      continue;
+    }
+    int found = 0;
+    for (int i = 0; i < 3; i++)
+      if (strcmp(s, PAIRS[i].name) == 0) {
+        *pairMask = 1 << i;
+        found = 1;
+      }
+    if (!found)
+      return -1;
+  }
+  return 0;
+}
+
 // Run at real-time priority with memory locked so Linux scheduling and paging
 // don't stretch a pair's dark time.  Not fatal if it fails (e.g. not root).
 static void goRealtime(void) {
@@ -211,8 +284,16 @@ static void goRealtime(void) {
   prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
+
+  int testMode = argc > 1 && strcmp(argv[1], "--test") == 0;
+  int testDigit = -1, testPairs = 7;
+  if ((argc > 1 && !testMode) ||
+      (testMode && parseTestArgs(argc, argv, &testDigit, &testPairs) < 0)) {
+    fprintf(stderr, "usage: %s [--test [0-9] [sec|min|hr]]\n", argv[0]);
+    return 2;
+  }
 
   chip = lgGpiochipOpen(GPIOCHIP);
   if (chip < 0) {
@@ -257,6 +338,16 @@ int main(void) {
   sigaction(SIGINT, &sa, NULL);
 
   goRealtime();
+
+  if (testMode) {
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
+    runTest(testDigit, testPairs);
+    shutdownDisplay();
+    if (spiFd >= 0)
+      close(spiFd);
+    lgGpiochipClose(chip);
+    return 0;
+  }
 
   time_t lastSecond = (time_t)-1;
   int offset = 0; // hours offset from the back-panel encoder
