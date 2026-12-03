@@ -43,7 +43,21 @@ The current into the PROGRAM pin sets every segment's current.
 
 Don't go below 680 Ω: 1.5 mA is the DM8880's top rated output current.
 
-## 2. Anode drive: the 68 kΩ base resistors
+## 2. Anode drive: R10, R14, R18 (68 kΩ → 33 kΩ)
+
+**Change:** replace the 68 kΩ series resistors **R10, R14 and R18** with
+**33 kΩ**. That raises each anode transistor's base drive from ≈ 9 µA to
+≈ 50 µA at 3.3 V logic. The calculation follows the table.
+
+| Display line | Series resistor (68 kΩ → 33 kΩ) | Base-to-ground resistor (22 kΩ, unchanged) | Transistor |
+|---|---|---|---|
+| SEC | R18 | R19 | Q9 |
+| MIN | R14 | R15 | Q7 |
+| HR | R10 | R11 | Q5 |
+
+The reference designators are read from a hard-to-read scan, so **check each
+part's value on the board before swapping**. R2 and R6 drive the 100-Day and
+Day digits, which the Pi doesn't use, so leave them alone.
 
 **How it's wired:** each anode line drives an MPSA43 (NPN) through a
 **68 kΩ** series resistor, with a **22 kΩ** resistor from base to ground. The
@@ -60,18 +74,11 @@ which switches the digit pair's anode onto the +160 V supply.
   voltage.
 - At 5 V, the base gets ≈ 34 µA, plenty.
 
-**Change:** the 68 kΩ resistors on the three lines the clock uses go to
-**33 kΩ**, giving ≈ 50 µA of base drive:
-
-| Display line | Series resistor (68 kΩ → 33 kΩ) | Base-to-ground resistor (22 kΩ) | Transistor |
-|---|---|---|---|
-| SEC | R18 | R19 | Q9 |
-| MIN | R14 | R15 | Q7 |
-| HR | R10 | R11 | Q5 |
-
-The reference designators are read from a hard-to-read scan, so **check each
-part's value on the board before swapping**. R2 and R6 drive the 100-Day and
-Day digits, which the Pi doesn't use.
+**With 33 kΩ at 3.3 V:**
+- Current through the 33 kΩ: (3.3 − 0.65) / 33 kΩ ≈ 80 µA
+- Lost in the 22 kΩ: ≈ 30 µA (unchanged)
+- Left for the base: **≈ 50 µA**, so 50 µA × 25 ≈ 1.25 mA of collector
+  capability, more than 3× the 0.37 mA needed.
 
 ## Alternative: fix the drive level instead of the resistors
 
