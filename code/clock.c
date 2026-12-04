@@ -1,3 +1,4 @@
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <lgpio.h>
@@ -59,6 +60,14 @@ static const int ENC_PINS[4] = {21, 20, 16, 12};
 static int chip = -1;          // lgpio gpiochip handle
 static int spiFd = -1;         // spidev handle; -1 = bit-bang fallback
 static uint32_t srOutput = 0;  // shadow of the shift register contents
+static long slowHalfUs = 0;    // --slow: bit-bang half clock period, 0 = off
+static struct timespec deadline; // multiplex timing, see waitUs()
+
+static void sleepUs(long us) {
+  struct timespec t = {us / 1000000L, (us % 1000000L) * 1000L};
+  while (nanosleep(&t, &t) < 0 && errno == EINTR)
+    ;
+}
 
 // Push srOutput to the 595s, MSB first, latched at the end.
 static void srShift(void) {
@@ -78,10 +87,20 @@ static void srShift(void) {
   lgGpioWrite(chip, SR_LATCH, 0);
   for (int bit = SR_BITS - 1; bit >= 0; --bit) {
     lgGpioWrite(chip, SR_DATA, (srOutput >> bit) & 1);
+    if (slowHalfUs)
+      sleepUs(slowHalfUs); // data setup
     lgGpioWrite(chip, SR_CLOCK, 1);
+    if (slowHalfUs)
+      sleepUs(slowHalfUs);
     lgGpioWrite(chip, SR_CLOCK, 0);
   }
+  if (slowHalfUs)
+    sleepUs(slowHalfUs);
   lgGpioWrite(chip, SR_LATCH, 1);
+  // A slow shift takes milliseconds, while the 595 outputs hold the previous
+  // image.  Start the next dwell/gap from now, so the shift doesn't eat it.
+  if (slowHalfUs)
+    clock_gettime(CLOCK_MONOTONIC, &deadline);
 }
 
 static void srWrite(uint32_t image) {
@@ -136,7 +155,6 @@ static void onSignal(int sig) {
 }
 
 // ---- timing: absolute deadlines on CLOCK_MONOTONIC so jitter doesn't add up
-static struct timespec deadline;
 
 static void tsAddUs(struct timespec *t, long us) {
   t->tv_nsec += us * 1000L;
@@ -207,6 +225,8 @@ static void shutdownDisplay(void) {
 //   clock --test            cycle 0-9 on every pair, 2 s per digit
 //   clock --test 8          hold 8 on every pair
 //   clock --test 1 sec      hold 1 on the seconds pair only
+//   --slow[=US]             bit-bang the 595s instead of SPI, US microseconds
+//                           per clock half-period (default 50)
 // Stop the service first: sudo systemctl stop clock
 #define TEST_STEP_S 2
 
@@ -257,6 +277,17 @@ static int parseTestArgs(int argc, char **argv, int *holdDigit,
   *pairMask = 7;
   for (int a = 2; a < argc; a++) {
     const char *s = argv[a];
+    if (strcmp(s, "--slow") == 0) {
+      slowHalfUs = 50;
+      continue;
+    }
+    if (strncmp(s, "--slow=", 7) == 0) {
+      char *end;
+      slowHalfUs = strtol(s + 7, &end, 10);
+      if (*end || slowHalfUs < 1 || slowHalfUs > 100000)
+        return -1;
+      continue;
+    }
     if (s[0] >= '0' && s[0] <= '9' && s[1] == '\0') {
       *holdDigit = s[0] - '0';
       continue;
@@ -271,6 +302,55 @@ static int parseTestArgs(int argc, char **argv, int *holdDigit,
       return -1;
   }
   return 0;
+}
+
+// --slow needs the SPI pins as plain GPIOs, but the SPI driver owns CE0
+// (GPIO 8) as its chip select.  Unbind the controller for the test and bind
+// it again afterwards, which also puts GPIO 10/11 back in SPI mode.
+#define SPI_DRV "/sys/bus/platform/drivers/spi-bcm2835"
+static char spiCtrl[64]; // e.g. "3f204000.spi"; empty = nothing unbound
+
+static int sysfsWrite(const char *path, const char *val) {
+  FILE *f = fopen(path, "w");
+  if (!f)
+    return -1;
+  int ok = fputs(val, f) >= 0;
+  return (fclose(f) == 0 && ok) ? 0 : -1;
+}
+
+static void spiUnbind(void) {
+  DIR *d = opendir(SPI_DRV);
+  if (!d)
+    return; // driver not loaded: pins are already free
+  struct dirent *e;
+  while ((e = readdir(d))) {
+    size_t n = strlen(e->d_name);
+    if (n > 4 && n < sizeof spiCtrl && strcmp(e->d_name + n - 4, ".spi") == 0) {
+      strcpy(spiCtrl, e->d_name);
+      break;
+    }
+  }
+  closedir(d);
+  if (!spiCtrl[0])
+    fprintf(stderr, "note: no SPI controller bound to " SPI_DRV ".  If an "
+            "earlier test was killed, restore it afterwards with\n"
+            "  echo 3f204000.spi | sudo tee " SPI_DRV "/bind\n");
+  if (spiCtrl[0] && sysfsWrite(SPI_DRV "/unbind", spiCtrl) < 0) {
+    fprintf(stderr, "can't unbind %s (%s)\n", spiCtrl, strerror(errno));
+    spiCtrl[0] = 0;
+  } else if (spiCtrl[0]) {
+    printf("unbound SPI controller %s for bit-banging\n", spiCtrl);
+  }
+}
+
+static void spiRebind(void) {
+  if (!spiCtrl[0])
+    return;
+  if (sysfsWrite(SPI_DRV "/bind", spiCtrl) < 0)
+    fprintf(stderr, "can't rebind %s (%s): reboot to restore SPI\n", spiCtrl,
+            strerror(errno));
+  else
+    printf("rebound SPI controller %s\n", spiCtrl);
 }
 
 // Run at real-time priority with memory locked so Linux scheduling and paging
@@ -291,7 +371,8 @@ int main(int argc, char **argv) {
   int testDigit = -1, testPairs = 7;
   if ((argc > 1 && !testMode) ||
       (testMode && parseTestArgs(argc, argv, &testDigit, &testPairs) < 0)) {
-    fprintf(stderr, "usage: %s [--test [0-9] [sec|min|hr]]\n", argv[0]);
+    fprintf(stderr, "usage: %s [--test [0-9] [sec|min|hr] [--slow[=US]]]\n",
+            argv[0]);
     return 2;
   }
 
@@ -302,8 +383,25 @@ int main(int argc, char **argv) {
     return -1;
   }
 
-  spiFd = openSpi();
-  if (spiFd >= 0) {
+  if (slowHalfUs) {
+    spiUnbind();
+    spiFd = -1;
+    printf("slow bit-bang: %ld us per clock half-period (~%ld ms per shift)\n",
+           slowHalfUs, (2 * SR_BITS + 1) * slowHalfUs / 1000);
+  } else {
+    spiFd = openSpi();
+  }
+  if (slowHalfUs) {
+    if (lgGpioClaimOutput(chip, 0, SR_DATA, 0) < 0 ||
+        lgGpioClaimOutput(chip, 0, SR_CLOCK, 0) < 0 ||
+        lgGpioClaimOutput(chip, 0, SR_LATCH, 1) < 0) {
+      printf("ERROR! can't claim shift register pins %s %i\n", __FILE__,
+             __LINE__);
+      lgGpiochipClose(chip);
+      spiRebind();
+      return -1;
+    }
+  } else if (spiFd >= 0) {
     printf("driving the display over %s at %d Hz\n", SPI_DEV, SPI_HZ);
   } else {
     printf("WARNING: can't open %s (%s); bit-banging GPIO instead.\n"
@@ -324,18 +422,21 @@ int main(int argc, char **argv) {
     if (lgGpioClaimInput(chip, LG_SET_PULL_UP, ENC_PINS[i]) < 0) {
       printf("ERROR! can't claim encoder gpio %d %s %i\n", ENC_PINS[i],
              __FILE__, __LINE__);
+      lgGpiochipClose(chip);
+      spiRebind();
       return -1;
     }
   }
 
   printf("RTC to derive True Time 60-DC display\n");
 
-  // exit cleanly on systemctl stop/restart, reboot or ctrl-c
+  // exit cleanly on systemctl stop/restart, reboot, ctrl-c or hangup
   struct sigaction sa = {0};
   sa.sa_handler = onSignal; // no SA_RESTART: interrupt sleeps promptly
   sigemptyset(&sa.sa_mask);
   sigaction(SIGTERM, &sa, NULL);
   sigaction(SIGINT, &sa, NULL);
+  sigaction(SIGHUP, &sa, NULL); // terminal closed: still clean up / rebind SPI
 
   goRealtime();
 
@@ -345,7 +446,8 @@ int main(int argc, char **argv) {
     shutdownDisplay();
     if (spiFd >= 0)
       close(spiFd);
-    lgGpiochipClose(chip);
+    lgGpiochipClose(chip); // releases the bit-bang pins
+    spiRebind();
     return 0;
   }
 
