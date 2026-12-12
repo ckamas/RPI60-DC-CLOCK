@@ -20,9 +20,8 @@
 # interrupt a Wi-Fi SSH session.
 #
 # Optional environment:
-#     AP_PASSWORD=...   WPA2 password (8-63 chars) for the setup access point.
-#                       Default: none - the AP is OPEN, so anyone nearby can
-#                       join it and change the clock's Wi-Fi.
+#     (The setup access point is always OPEN - no password, no encryption -
+#     and its captive portal pops up the setup page on connect.)
 #     AP_NAME=...       AP/mDNS name (default: rpiclock-<nnn>)
 #     COUNTRY=US        Wi-Fi regulatory country (required before Wi-Fi works
 #                       on current Pi OS; skip if the Imager already set it)
@@ -51,10 +50,6 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 [ -f "$REPO/code/clock.c" ] || { echo "can't find $REPO/code/clock.c" >&2; exit 1; }
 
 AP_NAME="${AP_NAME:-rpiclock-<nnn>}"
-AP_PASSWORD="${AP_PASSWORD:-}"
-if [ -n "$AP_PASSWORD" ] && { [ "${#AP_PASSWORD}" -lt 8 ] || [ "${#AP_PASSWORD}" -gt 63 ]; }; then
-    echo "AP_PASSWORD must be 8-63 characters" >&2; exit 1
-fi
 
 say() { printf '\n==> %s\n' "$*"; }
 warn() { printf 'WARNING: %s\n' "$*" >&2; }
@@ -160,7 +155,6 @@ iw reg get 2>/dev/null | grep -q 'country 00' &&
 say "Configuring Comitup"
 put_block /etc/comitup.conf "rpi60-dc-clock" <<EOF
 ap_name: ${AP_NAME}
-$( [ -n "$AP_PASSWORD" ] && echo "ap_password: ${AP_PASSWORD}" || true )
 external_callback: /usr/local/bin/comitup-callback
 EOF
 
@@ -273,37 +267,11 @@ EOF
 # at NM's copy in /run, which NM keeps up to date.
 ln -sfn /run/NetworkManager/resolv.conf /etc/resolv.conf
 
-# Comitup builds its WPA hotspot with only key-mgmt=wpa-psk, so NM offers
-# WPA1/TKIP too, and the Pi's brcmfmac driver refuses to start the AP
-# ("nl80211: kernel reports: key setting validation failed"). Pin it to
-# WPA2/CCMP, no PMF. Comitup has no option for this, so patch its nm.py
-# (idempotent; a comitup package upgrade undoes it - re-run setup.sh).
-COMITUP_NM=/usr/share/comitup/comitup/nm.py
-if [ -n "$AP_PASSWORD" ] || grep -q '^ap_password:' /etc/comitup.conf; then
-    if grep -q 'rpi60-dc-clock' "$COMITUP_NM"; then
-        echo "comitup hotspot already pinned to WPA2/CCMP"
-    elif python3 - "$COMITUP_NM" <<'PY'
-import sys
-path = sys.argv[1]
-src = open(path).read()
-anchor = '        settings["802-11-wireless-security"]["psk"] = password\n'
-if src.count(anchor) != 1:
-    sys.exit("anchor line not found exactly once")
-add = (
-    '        # rpi60-dc-clock: brcmfmac AP rejects WPA1/TKIP\n'
-    '        settings["802-11-wireless-security"]["proto"] = dbus.Array(["rsn"], signature="s")\n'
-    '        settings["802-11-wireless-security"]["pairwise"] = dbus.Array(["ccmp"], signature="s")\n'
-    '        settings["802-11-wireless-security"]["group"] = dbus.Array(["ccmp"], signature="s")\n'
-    '        settings["802-11-wireless-security"]["pmf"] = dbus.Int32(1)  # disable\n'
-)
-open(path, "w").write(src.replace(anchor, anchor + add))
-PY
-    then
-        echo "comitup hotspot pinned to WPA2/CCMP"
-    else
-        warn "could not patch $COMITUP_NM - a WPA hotspot may fail to start on brcmfmac"
-    fi
-fi
+# The hotspot is open (no ap_password), so Comitup's own dnsmasq answers every
+# DNS name with 10.41.0.1 and its web server redirects every URL to the setup
+# page: phones/laptops detect a captive portal and open it automatically.
+# Comitup rebuilds its hotspot profile on every start, so a password left in
+# an old profile goes away on the next boot.
 
 systemctl enable comitup.service avahi-daemon.service
 
