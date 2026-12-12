@@ -60,6 +60,11 @@
 #define SR_BIT_HOURS 11    // hours anode
 #define SR_BIT_LATCH_U3 12 // aux latch enable
 
+// Front-panel "locked" LED: GPIO 26 (header pin 37, GND on pin 39 in the same row)
+// -> 330 ohm -> LED -> GND.  Lit while the system clock is synchronised.
+#define LOCK_LED_GPIO 26
+static int lockLedOk = 0; // set once the pin is claimed
+
 // TM1637 6-digit module, bit-banged on two spare header pins (not SPI, not
 // the encoder).  GPIO 5 = header pin 29, GPIO 6 = header pin 31.
 #define TM_CLK 5
@@ -382,6 +387,11 @@ static void goRealtime(void) {
   prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
 }
 
+static void lockLed(int on) {
+  if (lockLedOk)
+    lgGpioWrite(chip, LOCK_LED_GPIO, on ? 1 : 0);
+}
+
 // ---- TM1637 ---------------------------------------------------------------
 static const uint8_t TM_FONT[10] = {0x3f, 0x06, 0x5b, 0x4f, 0x66,
                                     0x6d, 0x7d, 0x07, 0x7f, 0x6f};
@@ -459,7 +469,9 @@ static int runTm1637(void) {
         seg[1] |= TM_DP;
         seg[3] |= TM_DP;
       }
-      if (clockUnlocked() == 0) // sync lock: dot on the last digit
+      int locked = clockUnlocked() == 0;
+      lockLed(locked);
+      if (locked) // sync lock: dot on the last digit
         seg[5] |= TM_DP;
       tmShow(seg);
     }
@@ -468,6 +480,7 @@ static int runTm1637(void) {
     nanosleep(&ts, NULL);
   }
   tmOff();
+  lockLed(0);
   return 0;
 }
 
@@ -565,6 +578,11 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (lgGpioClaimOutput(chip, 0, LOCK_LED_GPIO, 0) < 0)
+    fprintf(stderr, "warning: can't claim lock LED gpio %d\n", LOCK_LED_GPIO);
+  else
+    lockLedOk = 1;
+
   printf("RTC to derive True Time 60-DC display\n");
 
   // exit cleanly on systemctl stop/restart, reboot, ctrl-c or hangup
@@ -613,7 +631,9 @@ int main(int argc, char **argv) {
       lastSecond = now;
       offset = readOffset(offset);
       int flags = BLANKING;
-      if (clockUnlocked() == 0)
+      int locked = clockUnlocked() == 0;
+      lockLed(locked);
+      if (locked)
         flags |= LOCK;
       if (utc.tm_sec & 1)
         flags |= DOTS;
@@ -628,6 +648,7 @@ int main(int argc, char **argv) {
   }
 
   shutdownDisplay();
+  lockLed(0);
   if (spiFd >= 0)
     close(spiFd);
   lgGpiochipClose(chip);
