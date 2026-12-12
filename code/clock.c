@@ -16,7 +16,13 @@
 #include <time.h>
 #include <unistd.h>
 
-// The display is a Sperry SP-35x Panaplex (neon gas discharge) multiplexed
+// Two displays are supported, chosen at start-up (default: tm1637):
+//   clock --display vfd       the Sperry Panaplex front panel (74HC595 chain)
+//   clock --display tm1637    a 6-digit TM1637 LED module
+// or set CLOCK_DISPLAY=vfd|tm1637 in the environment.  The back-panel UTC
+// offset encoder works with both.
+//
+// The VFD: the display is a Sperry SP-35x Panaplex (neon gas discharge) multiplexed
 // display, not LEDs.  Each digit pair's anode is switched on in turn; between
 // strobes its gas de-ionises, and if a pair stays dark too long some segments
 // fail to re-strike ("dropped segments").  Sperry's multiplex spec:
@@ -53,6 +59,18 @@
 #define SR_BIT_MINUTES 10  // minutes anode
 #define SR_BIT_HOURS 11    // hours anode
 #define SR_BIT_LATCH_U3 12 // aux latch enable
+
+// TM1637 6-digit module, bit-banged on two spare header pins (not SPI, not
+// the encoder).  GPIO 5 = header pin 29, GPIO 6 = header pin 31.
+#define TM_CLK 5
+#define TM_DIO 6
+#define TM_BRIGHTNESS 3 // 0 (dim) .. 7 (bright)
+#define TM_BIT_US 10    // half-bit time, ~50 kHz; the chip allows 500 kHz
+// Module digit order: address 0..5 -> left-to-right position.  Most 6-digit
+// modules are wired {2,1,0,5,4,3}, i.e. each group of three is reversed.  If
+// your digits come out scrambled, change this table (use {0,1,2,3,4,5} for a
+// module that is wired straight).
+static const int TM_ORDER[6] = {2, 1, 0, 5, 4, 3};
 
 // back-panel offset encoder: pin 1 = gnd, pins 2-5 = gpio 21,20,16,12
 static const int ENC_PINS[4] = {21, 20, 16, 12};
@@ -364,14 +382,133 @@ static void goRealtime(void) {
   prctl(PR_SET_TIMERSLACK, 1UL, 0, 0, 0);
 }
 
+// ---- TM1637 ---------------------------------------------------------------
+static const uint8_t TM_FONT[10] = {0x3f, 0x06, 0x5b, 0x4f, 0x66,
+                                    0x6d, 0x7d, 0x07, 0x7f, 0x6f};
+#define TM_DP 0x80
+
+static void tmDelay(void) { lguSleep(TM_BIT_US / 1e6); }
+static void tmClk(int v) { lgGpioWrite(chip, TM_CLK, v); tmDelay(); }
+static void tmDio(int v) { lgGpioWrite(chip, TM_DIO, v); tmDelay(); }
+
+static void tmStart(void) { tmDio(1); tmClk(1); tmDio(0); tmClk(0); }
+static void tmStop(void) { tmClk(0); tmDio(0); tmClk(1); tmDio(1); }
+
+// Send a byte LSB first.  The chip pulls DIO low to ACK during the 9th clock;
+// we keep driving DIO low then, so there is no contention and no need to
+// turn the pin around.  The ACK is not checked.
+static void tmByte(uint8_t b) {
+  for (int i = 0; i < 8; i++) {
+    tmDio((b >> i) & 1);
+    tmClk(1);
+    tmClk(0);
+  }
+  tmDio(0);
+  tmClk(1);
+  tmClk(0);
+}
+
+// pos[] is left-to-right segment data for the six digits.
+static void tmShow(const uint8_t pos[6]) {
+  uint8_t mem[6];
+  for (int i = 0; i < 6; i++)
+    mem[TM_ORDER[i]] = pos[i];
+  tmStart(); tmByte(0x40); tmStop();           // auto-increment address
+  tmStart(); tmByte(0xC0);                      // start at address 0
+  for (int i = 0; i < 6; i++)
+    tmByte(mem[i]);
+  tmStop();
+  tmStart(); tmByte(0x88 | (TM_BRIGHTNESS & 7)); tmStop(); // display on
+}
+
+static void tmOff(void) {
+  tmStart(); tmByte(0x80); tmStop(); // display off
+}
+
+static int runTm1637(void) {
+  if (lgGpioClaimOutput(chip, 0, TM_CLK, 1) < 0 ||
+      lgGpioClaimOutput(chip, 0, TM_DIO, 1) < 0) {
+    printf("ERROR! can't claim TM1637 gpio %d/%d %s %i\n", TM_CLK, TM_DIO,
+           __FILE__, __LINE__);
+    return -1;
+  }
+  printf("driving a TM1637 on GPIO %d (CLK) / %d (DIO)\n", TM_CLK, TM_DIO);
+
+  // The VFD stays wired to the SPI pins.  Park it blank so no anode is left
+  // lit at random by whatever the shift registers powered up holding.
+  clock_gettime(CLOCK_MONOTONIC, &deadline);
+  loadAux(0);
+  srWrite(0);
+
+  time_t lastSecond = (time_t)-1;
+  int offset = 0;
+  while (!stopRequested) {
+    time_t now = time(NULL);
+    if (now != lastSecond) {
+      lastSecond = now;
+      struct tm utc;
+      gmtime_r(&now, &utc);
+      offset = readOffset(offset);
+      int hours = ((utc.tm_hour - offset) % 24 + 24) % 24;
+      int v[6] = {hours / 10,       hours % 10,       utc.tm_min / 10,
+                  utc.tm_min % 10, utc.tm_sec / 10, utc.tm_sec % 10};
+      uint8_t seg[6];
+      for (int i = 0; i < 6; i++)
+        seg[i] = TM_FONT[v[i]];
+      if (utc.tm_sec & 1) { // blinking colons
+        seg[1] |= TM_DP;
+        seg[3] |= TM_DP;
+      }
+      if (clockUnlocked() == 0) // sync lock: dot on the last digit
+        seg[5] |= TM_DP;
+      tmShow(seg);
+    }
+    // wake ~20x a second to catch the next second boundary promptly
+    struct timespec ts = {0, 50 * 1000000L};
+    nanosleep(&ts, NULL);
+  }
+  tmOff();
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
+
+  // pick the display; strip --display from argv so the rest is unchanged
+  const char *which = getenv("CLOCK_DISPLAY");
+  for (int i = 1; i < argc;) {
+    int n = 0;
+    if (!strcmp(argv[i], "--display") && i + 1 < argc) {
+      which = argv[i + 1];
+      n = 2;
+    } else if (!strncmp(argv[i], "--display=", 10)) {
+      which = argv[i] + 10;
+      n = 1;
+    }
+    if (!n) {
+      i++;
+      continue;
+    }
+    for (int j = i; j + n <= argc; j++)
+      argv[j] = argv[j + n];
+    argc -= n;
+  }
+  int useTm = 1; // default: tm1637
+  if (which && *which) {
+    if (!strcmp(which, "vfd"))
+      useTm = 0;
+    else if (strcmp(which, "tm1637")) {
+      fprintf(stderr, "unknown display '%s' (use tm1637 or vfd)\n", which);
+      return 2;
+    }
+  }
 
   int testMode = argc > 1 && strcmp(argv[1], "--test") == 0;
   int testDigit = -1, testPairs = 7;
   if ((argc > 1 && !testMode) ||
       (testMode && parseTestArgs(argc, argv, &testDigit, &testPairs) < 0)) {
-    fprintf(stderr, "usage: %s [--test [0-9] [sec|min|hr] [--slow[=US]]]\n",
+    fprintf(stderr, "usage: %s [--display tm1637|vfd] [--test [0-9] [sec|min|hr] "
+            "[--slow[=US]]]   (--test drives the VFD)\n",
             argv[0]);
     return 2;
   }
@@ -439,6 +576,17 @@ int main(int argc, char **argv) {
   sigaction(SIGHUP, &sa, NULL); // terminal closed: still clean up / rebind SPI
 
   goRealtime();
+
+  if (testMode)
+    useTm = 0; // --test is a VFD tool
+
+  if (useTm) {
+    int rc = runTm1637();
+    if (spiFd >= 0)
+      close(spiFd);
+    lgGpiochipClose(chip);
+    return rc;
+  }
 
   if (testMode) {
     clock_gettime(CLOCK_MONOTONIC, &deadline);

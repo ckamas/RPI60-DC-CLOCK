@@ -349,12 +349,18 @@ Description=clock driver for 60-sc display
 After=chrony.service
 
 [Service]
+EnvironmentFile=-/etc/default/clock
 ExecStart=/usr/local/bin/clock
 Restart=always
 
 [Install]
 WantedBy=multi-user.target
 EOF
+# Which display to drive: tm1637 (default) or vfd.  Never overwritten, so a
+# choice made here survives re-running setup.sh.
+if [ ! -f /etc/default/clock ]; then
+    printf '# display driven by clock.service: tm1637 or vfd\nCLOCK_DISPLAY=tm1637\n' > /etc/default/clock
+fi
 systemctl daemon-reload
 systemctl enable clock.service
 
