@@ -308,8 +308,12 @@ dtparam=spi=on
 EOF
 
 say "Building and installing the clock"
-gcc -Wall -O2 "$REPO/code/clock.c" -o /usr/local/bin/clock -llgpio
-chmod 755 /usr/local/bin/clock
+# The running binary can't be overwritten ("Text file busy"), so stop the
+# service first and put the new one in place with an atomic rename.
+systemctl stop clock.service 2>/dev/null || true
+gcc -Wall -O2 "$REPO/code/clock.c" -o /usr/local/bin/clock.new -llgpio
+chmod 755 /usr/local/bin/clock.new
+mv -f /usr/local/bin/clock.new /usr/local/bin/clock
 
 cat > /etc/systemd/system/clock.service <<'EOF'
 [Unit]
