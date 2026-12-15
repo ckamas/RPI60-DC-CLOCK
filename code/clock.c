@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <lgpio.h>
+#include <linux/i2c-dev.h>
 #include <linux/spi/spidev.h>
 #include <sched.h>
 #include <signal.h>
@@ -19,7 +20,9 @@
 // Two displays are supported, chosen at start-up (default: tm1637):
 //   clock --display vfd       the Sperry Panaplex front panel (74HC595 chain)
 //   clock --display tm1637    a 6-digit TM1637 LED module
-// or set CLOCK_DISPLAY=vfd|tm1637 in the environment.  The back-panel UTC
+//   clock --display qwiic     two SparkFun Qwiic 4-digit 14-segment displays
+//                             (HT16K33, I2C): HH:MM and SS:cc (cc = 1/100 s)
+// or set CLOCK_DISPLAY=vfd|tm1637|qwiic in the environment.  The back-panel UTC
 // offset encoder works with both.
 //
 // The VFD: the display is a Sperry SP-35x Panaplex (neon gas discharge) multiplexed
@@ -76,6 +79,16 @@ static int lockLedOk = 0; // set once the pin is claimed
 // your digits come out scrambled, change this table (use {0,1,2,3,4,5} for a
 // module that is wired straight).
 static const int TM_ORDER[6] = {2, 1, 0, 5, 4, 3};
+
+// SparkFun Qwiic Alphanumeric Display (HT16K33) x2 on the Pi's I2C bus 1
+// (GPIO 2 SDA = header pin 3, GPIO 3 SCL = header pin 5; needs dtparam=i2c_arm=on).
+// Left module shows HH:MM, right module shows SS:cc (cc = hundredths of a second).
+// Addresses are set with the A0/A1 jumpers on the back of each board:
+// 0x70 = none cut (default), 0x71 = A0 closed.
+#define QW_I2C_DEV "/dev/i2c-1"
+#define QW_ADDR_HM 0x70
+#define QW_ADDR_SC 0x71
+#define QW_BRIGHTNESS 8 // 0 (dim) .. 15 (bright)
 
 // back-panel offset encoder: pin 1 = gnd, pins 2-5 = gpio 21,20,16,12
 static const int ENC_PINS[4] = {21, 20, 16, 12};
@@ -484,6 +497,137 @@ static int runTm1637(void) {
   return 0;
 }
 
+// ---- SparkFun Qwiic 14-segment (HT16K33) ---------------------------------
+// Segment bits A..N = bit 0..13, as in SparkFun's character table.
+static const uint16_t QW_FONT[10] = {0x003f, 0x1006, 0x015b, 0x014f, 0x0166,
+                                     0x016d, 0x017d, 0x1401, 0x017f, 0x0167};
+static int qwFd = -1;
+
+// Put the segments of 14-seg digit d (0..3, left to right) into the HT16K33's
+// 16-byte RAM.  Segment s lives at byte 2*com, bit d (+4 for segments H..N);
+// com is the segment's COM line, which SparkFun's library derives as below.
+static void qwPlace(uint8_t ram[16], int d, uint16_t segs) {
+  for (int s = 0; s < 14; s++) {
+    if (!((segs >> s) & 1))
+      continue;
+    int com = s > 6 ? s - 7 : s;
+    if (s == 8) // I
+      com = 0;
+    if (s == 7) // H
+      com = 1;
+    ram[com * 2] |= 1 << (d + (s > 6 ? 4 : 0));
+  }
+}
+
+static int qwCmd(int addr, uint8_t cmd) {
+  if (ioctl(qwFd, I2C_SLAVE, addr) < 0)
+    return -1;
+  return write(qwFd, &cmd, 1) == 1 ? 0 : -1;
+}
+
+static int qwInit(int addr) {
+  if (qwCmd(addr, 0x21) < 0) // oscillator on
+    return -1;
+  qwCmd(addr, 0xE0 | (QW_BRIGHTNESS & 15));
+  qwCmd(addr, 0x81); // display on, no blink
+  return 0;
+}
+
+// Write the 16 RAM bytes; returns 0 on success.
+static int qwWrite(int addr, const uint8_t ram[16]) {
+  uint8_t buf[17] = {0};
+  memcpy(buf + 1, ram, 16);
+  if (ioctl(qwFd, I2C_SLAVE, addr) < 0)
+    return -1;
+  return write(qwFd, buf, 17) == 17 ? 0 : -1;
+}
+
+// Four digits plus the colon (RAM byte 1 bit 0) and decimal point (byte 3 bit 0).
+static void qwFrame(uint8_t ram[16], const int v[4], int colon, int dp) {
+  memset(ram, 0, 16);
+  for (int i = 0; i < 4; i++)
+    qwPlace(ram, i, QW_FONT[v[i]]);
+  if (colon)
+    ram[1] |= 1;
+  if (dp)
+    ram[3] |= 1;
+}
+
+static int runQwiic(void) {
+  qwFd = open(QW_I2C_DEV, O_RDWR);
+  if (qwFd < 0) {
+    printf("ERROR! can't open %s (%s); enable I2C (dtparam=i2c_arm=on)\n",
+           QW_I2C_DEV, strerror(errno));
+    return -1;
+  }
+  printf("driving Qwiic displays on %s: HH:MM at 0x%02x, SS:cc at 0x%02x\n",
+         QW_I2C_DEV, QW_ADDR_HM, QW_ADDR_SC);
+  if (qwInit(QW_ADDR_HM) < 0)
+    fprintf(stderr, "warning: no display answering at 0x%02x\n", QW_ADDR_HM);
+  if (qwInit(QW_ADDR_SC) < 0)
+    fprintf(stderr, "warning: no display answering at 0x%02x\n", QW_ADDR_SC);
+
+  // The VFD stays wired to the SPI pins.  Park it blank (see runTm1637).
+  clock_gettime(CLOCK_MONOTONIC, &deadline);
+  loadAux(0);
+  srWrite(0);
+
+  uint8_t lastHm[16], lastSc[16];
+  memset(lastHm, 0xff, sizeof lastHm); // force the first write
+  memset(lastSc, 0xff, sizeof lastSc);
+  int offset = 0, locked = 0, hmBad = 0, scBad = 0;
+  time_t lastSecond = (time_t)-1;
+  while (!stopRequested) {
+    struct timespec rt;
+    clock_gettime(CLOCK_REALTIME, &rt);
+    struct tm utc;
+    gmtime_r(&rt.tv_sec, &utc);
+    if (rt.tv_sec != lastSecond) { // once a second: offset switches, lock state
+      lastSecond = rt.tv_sec;
+      offset = readOffset(offset);
+      locked = clockUnlocked() == 0;
+      lockLed(locked);
+    }
+    int hours = ((utc.tm_hour - offset) % 24 + 24) % 24;
+    int cs = rt.tv_nsec / 10000000; // 0..99
+
+    int hm[4] = {hours / 10, hours % 10, utc.tm_min / 10, utc.tm_min % 10};
+    int sc[4] = {utc.tm_sec / 10, utc.tm_sec % 10, cs / 10, cs % 10};
+    uint8_t ram[16];
+
+    // HH:MM: colon blinks once a second; decimal point = sync lock
+    qwFrame(ram, hm, utc.tm_sec & 1, locked);
+    if (memcmp(ram, lastHm, 16)) {
+      int bad = qwWrite(QW_ADDR_HM, ram) < 0;
+      if (bad && !hmBad)
+        fprintf(stderr, "warning: write to 0x%02x failed\n", QW_ADDR_HM);
+      if (!bad && hmBad)
+        qwInit(QW_ADDR_HM); // came back (hot-plug / power glitch)
+      hmBad = bad;
+      memcpy(lastHm, ram, 16);
+    }
+    // SS:cc: solid colon
+    qwFrame(ram, sc, 1, 0);
+    if (memcmp(ram, lastSc, 16)) {
+      int bad = qwWrite(QW_ADDR_SC, ram) < 0;
+      if (bad && !scBad)
+        fprintf(stderr, "warning: write to 0x%02x failed\n", QW_ADDR_SC);
+      if (!bad && scBad)
+        qwInit(QW_ADDR_SC);
+      scBad = bad;
+      memcpy(lastSc, ram, 16);
+    }
+    struct timespec ts = {0, 2 * 1000000L}; // poll for the next 1/100 s
+    nanosleep(&ts, NULL);
+  }
+  uint8_t blank[16] = {0};
+  qwWrite(QW_ADDR_HM, blank);
+  qwWrite(QW_ADDR_SC, blank);
+  lockLed(0);
+  close(qwFd);
+  return 0;
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
 
@@ -507,11 +651,14 @@ int main(int argc, char **argv) {
     argc -= n;
   }
   int useTm = 1; // default: tm1637
+  int useQw = 0;
   if (which && *which) {
     if (!strcmp(which, "vfd"))
       useTm = 0;
+    else if (!strcmp(which, "qwiic"))
+      useTm = 0, useQw = 1;
     else if (strcmp(which, "tm1637")) {
-      fprintf(stderr, "unknown display '%s' (use tm1637 or vfd)\n", which);
+      fprintf(stderr, "unknown display '%s' (use tm1637, qwiic or vfd)\n", which);
       return 2;
     }
   }
@@ -520,7 +667,7 @@ int main(int argc, char **argv) {
   int testDigit = -1, testPairs = 7;
   if ((argc > 1 && !testMode) ||
       (testMode && parseTestArgs(argc, argv, &testDigit, &testPairs) < 0)) {
-    fprintf(stderr, "usage: %s [--display tm1637|vfd] [--test [0-9] [sec|min|hr] "
+    fprintf(stderr, "usage: %s [--display tm1637|qwiic|vfd] [--test [0-9] [sec|min|hr] "
             "[--slow[=US]]]   (--test drives the VFD)\n",
             argv[0]);
     return 2;
@@ -596,7 +743,15 @@ int main(int argc, char **argv) {
   goRealtime();
 
   if (testMode)
-    useTm = 0; // --test is a VFD tool
+    useTm = useQw = 0; // --test is a VFD tool
+
+  if (useQw) {
+    int rc = runQwiic();
+    if (spiFd >= 0)
+      close(spiFd);
+    lgGpiochipClose(chip);
+    return rc;
+  }
 
   if (useTm) {
     int rc = runTm1637();

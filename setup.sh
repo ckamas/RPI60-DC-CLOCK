@@ -307,6 +307,14 @@ put_block "$BOOTFS/config.txt" "rpi60-dc-clock-spi" <<'EOF'
 dtparam=spi=on
 EOF
 
+# I2C bus 1 (GPIO 2/3) for the optional Qwiic 14-segment displays
+# (CLOCK_DISPLAY=qwiic).  Harmless if they are not fitted.
+say "Enabling I2C"
+put_block "$BOOTFS/config.txt" "rpi60-dc-clock-i2c" <<'EOF'
+[all]
+dtparam=i2c_arm=on
+EOF
+
 say "Building and installing the clock"
 # The running binary can't be overwritten ("Text file busy"), so stop the
 # service first and put the new one in place with an atomic rename.
@@ -328,10 +336,10 @@ Restart=always
 [Install]
 WantedBy=multi-user.target
 EOF
-# Which display to drive: tm1637 (default) or vfd.  Never overwritten, so a
+# Which display to drive: tm1637 (default), qwiic or vfd.  Never overwritten, so a
 # choice made here survives re-running setup.sh.
 if [ ! -f /etc/default/clock ]; then
-    printf '# display driven by clock.service: tm1637 or vfd\nCLOCK_DISPLAY=tm1637\n' > /etc/default/clock
+    printf '# display driven by clock.service: tm1637, qwiic or vfd\nCLOCK_DISPLAY=tm1637\n' > /etc/default/clock
 fi
 systemctl daemon-reload
 systemctl enable clock.service
